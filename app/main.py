@@ -649,7 +649,7 @@ def update_order_lifecycle(
     admin_key: str = Header(..., alias="X-Admin-Key"),
     db: Session = Depends(get_db)
 ):
-
+    # 1. Verify admin key.
     expected_key = os.getenv("ORDER_STATUS_ADMIN_KEY")
 
     if not expected_key:
@@ -667,6 +667,7 @@ def update_order_lifecycle(
             detail="Invalid admin key"
         )
 
+    # 2. Find order.
     order = db.query(Order).filter(
         Order.id == order_id
     ).first()
@@ -677,6 +678,7 @@ def update_order_lifecycle(
             detail="Order not found"
         )
 
+    # 3. Define valid order transitions.
     transitions = {
         "PLACED": "CONFIRMED",
         "CONFIRMED": "PREPARING",
@@ -700,6 +702,7 @@ def update_order_lifecycle(
             detail=f"Next allowed status: {next_status}"
         )
 
+    # 4. Find accepted rider offer when required.
     accepted_offer = None
 
     if status_update.status in ["PICKED_UP", "DELIVERED"]:
@@ -717,25 +720,24 @@ def update_order_lifecycle(
 
     try:
 
-        # 1. Update order status.
+        # 5. Update order status.
         order.status = status_update.status
 
-        # 2. Handle delivery completion.
+        # 6. Handle delivery completion.
         if status_update.status == "DELIVERED":
 
-            # Mark this offer as completed.
+            # Mark offer as completed.
             accepted_offer.status = "COMPLETED"
 
-            # Find the assigned rider.
+            # Find assigned rider.
             rider = db.query(Rider).filter(
                 Rider.id == accepted_offer.rider_id
             ).first()
 
             if rider:
 
-                # Check whether the rider has
-                # any other active offers.
-                other_active_offer = (
+            # Count remaining reserved deliveries.
+                reserved_delivery_count = (
                     db.query(DispatchOffer)
                     .join(
                         Order,
@@ -750,16 +752,14 @@ def update_order_lifecycle(
                             ["DELIVERED", "CANCELLED"]
                         )
                     )
-                    .first()
+                    .count()
                 )
 
-                # Release rider only when no
-                # other active offers exist.
+                # Rider is available if capacity is not full.
                 rider.is_available = (
-                    other_active_offer is None
+                    reserved_delivery_count < rider.capacity
                 )
-
-        # 3. Save database changes.
+        # 7. Save database changes.
         db.commit()
         db.refresh(order)
 
@@ -1118,107 +1118,140 @@ def accept_rider_offer(
     db: Session = Depends(get_db),
     current_rider: Rider = Depends(get_current_rider)
 ):
-
-    # 1. Verify logged-in rider
+        # 1. Verify logged-in rider
     if rider_id != current_rider.id:
         raise HTTPException(
             status_code=403,
             detail="You cannot accept another rider's offer"
         )
 
-    # 2. Find rider
-    rider = current_rider
-
-    # 3. Find offer
-    offer = db.query(DispatchOffer).filter(
-        DispatchOffer.id == offer_id,
-        DispatchOffer.rider_id == rider_id
-    ).first()
-
-    if not offer:
-        raise HTTPException(
-            status_code=404,
-            detail="Offer not found"
-        )
-
-    # 4. Check offer status
-    if offer.status != "PENDING":
-        raise HTTPException(
-            status_code=400,
-            detail="Offer is not available"
-        )
-
-    # 5. Check offer expiry
-    if offer.expires_at <= datetime.now():
-        offer.status = "EXPIRED"
-        db.commit()
-
-        raise HTTPException(
-            status_code=400,
-            detail="Offer has expired"
-        )
-
-    # 6. Find order and lock the row
-    order = db.query(Order).filter(
-        Order.id == offer.order_id
-    ).with_for_update().first()
-
-    if not order:
-        raise HTTPException(
-            status_code=404,
-            detail="Order not found"
-        )
-
-    # 7. Check order status
-    if order.status != "PLACED":
-        raise HTTPException(
-            status_code=400,
-            detail="Order is not available for delivery"
-        )
-
-    # 8. Check whether another rider accepted this order
-    already_accepted = db.query(DispatchOffer).filter(
-        DispatchOffer.order_id == order.id,
-        DispatchOffer.status == "ACCEPTED"
-    ).with_for_update().first()
-
-    if already_accepted:
-        raise HTTPException(
-            status_code=400,
-            detail="Another rider has already accepted this order"
-        )
-
-    # 9. Check whether this rider has another active delivery
-    active_delivery = (
-        db.query(DispatchOffer)
-        .join(Order, DispatchOffer.order_id == Order.id)
-        .filter(
-            DispatchOffer.rider_id == rider.id,
-            DispatchOffer.status == "ACCEPTED",
-            DispatchOffer.order_id != order.id,
-            Order.status.notin_(["DELIVERED", "CANCELLED"])
-        )
-        .first()
-    )
-
-    if active_delivery:
-        raise HTTPException(
-            status_code=400,
-            detail="Rider already has an active delivery"
-        )
-
-    # 10. Check rider availability
-    if not rider.is_available:
-        raise HTTPException(
-            status_code=400,
-            detail="Rider is not available"
-        )
-
-    # 11. Accept offer
     try:
-        offer.status = "ACCEPTED"
-        rider.is_available = False
+        # 2. Lock rider row
+        rider = (
+            db.query(Rider)
+            .filter(Rider.id == rider_id)
+            .with_for_update()
+            .first()
+        )
 
+        if not rider:
+            raise HTTPException(
+                status_code=404,
+                detail="Rider not found"
+            )
+
+        # 3. Find and lock offer
+        offer = (
+            db.query(DispatchOffer)
+            .filter(
+                DispatchOffer.id == offer_id,
+                DispatchOffer.rider_id == rider_id
+            )
+            .with_for_update()
+            .first()
+        )
+
+        if not offer:
+            raise HTTPException(
+                status_code=404,
+                detail="Offer not found"
+            )
+
+        if offer.status != "PENDING":
+            raise HTTPException(
+                status_code=400,
+                detail="Offer is not available"
+            )
+
+        # 4. Check offer expiry
+        if offer.expires_at <= datetime.now():
+            offer.status = "EXPIRED"
+            db.commit()
+
+            raise HTTPException(
+                status_code=400,
+                detail="Offer has expired"
+            )
+
+        # 5. Find and lock order
+        order = (
+            db.query(Order)
+            .filter(Order.id == offer.order_id)
+            .with_for_update()
+            .first()
+        )
+
+        if not order:
+            raise HTTPException(
+                status_code=404,
+                detail="Order not found"
+            )
+
+        # 6. Verify order status
+        if order.status != "READY_FOR_PICKUP":
+            raise HTTPException(
+                status_code=400,
+                detail="Order is not ready for delivery"
+            )
+
+        # 7. Verify payment
+        if order.payment_status != "SUCCESS":
+            raise HTTPException(
+                status_code=400,
+                detail="Order payment is not successful"
+            )
+
+        # 8. Prevent duplicate order assignment
+        already_accepted = (
+            db.query(DispatchOffer)
+            .filter(
+                DispatchOffer.order_id == order.id,
+                DispatchOffer.status == "ACCEPTED"
+            )
+            .first()
+        )
+
+        if already_accepted:
+            raise HTTPException(
+                status_code=400,
+                detail="Another rider has already accepted this order"
+            )
+
+        # 9. Count reserved delivery slots.
+        # Both PENDING and ACCEPTED offers use capacity.
+
+        reserved_delivery_count = (
+            db.query(DispatchOffer)
+            .join(
+                Order,
+                DispatchOffer.order_id == Order.id
+            )
+            .filter(
+                DispatchOffer.rider_id == rider.id,
+                DispatchOffer.status.in_(
+                    ["PENDING", "ACCEPTED"]
+                ),
+                Order.status.notin_(
+                    ["DELIVERED", "CANCELLED"]
+                )
+            )
+            .count()
+        )
+
+        # 10. Enforce rider capacity.
+        # Current PENDING offer is already included.
+
+        if reserved_delivery_count > rider.capacity:
+            raise HTTPException(
+                status_code=400,
+                detail="Rider has reached maximum delivery capacity"
+            )
+
+        offer.status = "ACCEPTED"
+
+        rider.is_available = (
+            reserved_delivery_count < rider.capacity
+        )
         db.commit()
         db.refresh(offer)
 
@@ -1228,14 +1261,17 @@ def accept_rider_offer(
             "order_id": order.id,
             "rider_id": rider.id,
             "rider_name": rider.name,
-            "offer_status": offer.status
+            "offer_status": offer.status,
+            "reserved_deliveries": reserved_delivery_count,
+            "rider_capacity": rider.capacity
         }
 
-    except Exception as error:
+    except HTTPException:
         db.rollback()
+        raise
 
-        print("RIDER OFFER ACCEPTANCE ERROR:", repr(error))
-
+    except Exception:
+        db.rollback()
         raise HTTPException(
             status_code=500,
             detail="Failed to accept delivery offer"

@@ -1,6 +1,8 @@
 import time
 from datetime import datetime, timedelta
 
+from sqlalchemy import func
+
 from app.database import SessionLocal
 from app.smart_rider import select_best_rider
 
@@ -18,7 +20,7 @@ from app.models import (
 
 MAX_RETRY_ATTEMPTS = 10
 WORKER_INTERVAL = 5
-OFFER_VALIDITY_MINUTES = 5
+OFFER_VALIDITY_SECONDS = 30
 
 
 # =====================================
@@ -55,7 +57,9 @@ def process_expired_offers(db):
 
         order = (
             db.query(Order)
-            .filter(Order.id == offer.order_id)
+            .filter(
+                Order.id == offer.order_id
+            )
             .first()
         )
 
@@ -112,19 +116,27 @@ def process_dispatch_jobs():
     try:
 
         # 1. Process expired offers.
+
         process_expired_offers(db)
 
-        # 2. Get pending or waiting job.
-        # PENDING jobs get priority over WAITING jobs.
+        # 2. Get eligible pending or waiting jobs.
+        # Dispatch only after successful payment
+        # and restaurant readiness.
+
         job = (
             db.query(DispatchJob)
+            .join(
+                Order,
+                DispatchJob.order_id == Order.id
+            )
             .filter(
                 DispatchJob.status.in_(
                     ["PENDING", "WAITING"]
-                )
+                ),
+                Order.payment_status == "SUCCESS",
+                Order.status == "READY_FOR_PICKUP"
             )
             .order_by(
-                DispatchJob.status.asc(),
                 DispatchJob.id.asc()
             )
             .first()
@@ -134,6 +146,7 @@ def process_dispatch_jobs():
             return
 
         # 3. Get order.
+
         order = (
             db.query(Order)
             .filter(
@@ -151,6 +164,7 @@ def process_dispatch_jobs():
             return
 
         # 4. Check cancellation.
+
         if order.status == "CANCELLED":
 
             job.status = "CANCELLED"
@@ -162,6 +176,7 @@ def process_dispatch_jobs():
             return
 
         # 5. Check existing active offer.
+
         existing_offer = (
             db.query(DispatchOffer)
             .filter(
@@ -182,6 +197,7 @@ def process_dispatch_jobs():
             return
 
         # 6. Check maximum attempts.
+
         if job.attempts >= MAX_RETRY_ATTEMPTS:
 
             job.status = "FAILED"
@@ -195,6 +211,7 @@ def process_dispatch_jobs():
             return
 
         # 7. Get restaurant.
+
         restaurant = order.restaurant
 
         if not restaurant:
@@ -206,6 +223,7 @@ def process_dispatch_jobs():
             return
 
         # 8. Get available riders.
+
         available_riders = (
             db.query(Rider)
             .filter(
@@ -214,10 +232,13 @@ def process_dispatch_jobs():
             .all()
         )
 
-        # 9. Get riders having active offers
-        # across all non-completed orders.
+        # 9. Count active offers for each rider.
+
         active_offers = (
-            db.query(DispatchOffer.rider_id)
+            db.query(
+                DispatchOffer.rider_id,
+                func.count(DispatchOffer.id)
+            )
             .join(
                 Order,
                 DispatchOffer.order_id == Order.id
@@ -230,30 +251,36 @@ def process_dispatch_jobs():
                     ["DELIVERED", "CANCELLED"]
                 )
             )
-            .distinct()
+            .group_by(
+                DispatchOffer.rider_id
+            )
             .all()
         )
 
-        active_rider_ids = {
-            row[0] for row in active_offers
+        active_offer_counts = {
+            rider_id: count
+            for rider_id, count in active_offers
         }
 
-        # 10. Exclude riders already having
-        # pending or accepted offers.
+        # 10. Select riders with remaining capacity.
+
         eligible_riders = [
             rider
             for rider in available_riders
-            if rider.id not in active_rider_ids
+            if active_offer_counts.get(
+                rider.id, 0
+            ) < rider.capacity
         ]
 
         # 11. Debug information.
+
         print("\n========== DISPATCH DEBUG ==========")
 
         print("Order ID:", job.order_id)
 
         print(
-            "Active rider IDs:",
-            active_rider_ids
+            "Active offer counts:",
+            active_offer_counts
         )
 
         print(
@@ -267,12 +294,14 @@ def process_dispatch_jobs():
         )
 
         # 12. Select nearest eligible rider.
+
         rider = select_best_rider(
             eligible_riders,
             restaurant
         )
 
         # 13. No eligible rider available.
+
         if not rider:
 
             job.status = "WAITING"
@@ -290,6 +319,7 @@ def process_dispatch_jobs():
             return
 
         # 14. Create new rider offer.
+
         new_offer = DispatchOffer(
             order_id=job.order_id,
             rider_id=rider.id,
@@ -297,7 +327,7 @@ def process_dispatch_jobs():
             expires_at=(
                 datetime.now()
                 + timedelta(
-                    minutes=OFFER_VALIDITY_MINUTES
+                    seconds=OFFER_VALIDITY_SECONDS
                 )
             ),
             created_at=datetime.now()
@@ -306,6 +336,7 @@ def process_dispatch_jobs():
         db.add(new_offer)
 
         # 15. Update dispatch job.
+
         job.status = "PROCESSED"
         job.attempts += 1
         job.processed_at = datetime.now()
@@ -319,6 +350,10 @@ def process_dispatch_jobs():
         print("Rider Name:", rider.name)
         print("Attempt:", job.attempts)
 
+        print(
+            f"Offer Validity: {OFFER_VALIDITY_SECONDS} seconds"
+        )
+
         print("====================================\n")
 
     except Exception as e:
@@ -330,6 +365,8 @@ def process_dispatch_jobs():
     finally:
 
         db.close()
+
+
 # =====================================
 # WORKER START
 # =====================================
