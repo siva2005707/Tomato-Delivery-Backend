@@ -17,3 +17,6 @@ __pycache__/
 
 # Logs
 *.log
+
+# Local backup
+app/worker_backup.py
