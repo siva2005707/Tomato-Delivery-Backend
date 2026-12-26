@@ -1,4 +1,5 @@
 from uuid import uuid4
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -10,6 +11,32 @@ client = TestClient(app)
 # Unique customer details for every test run
 TEST_EMAIL = f"pytest_{uuid4().hex}@example.com"
 TEST_PASSWORD = "TestPass123"
+# =====================================
+# TEST 9: WEBHOOK EXPIRED TIMESTAMP
+# =====================================
+
+def test_webhook_rejects_expired_timestamp():
+
+    timestamp = str(int(time.time()) - 600)
+
+    response = client.post(
+        "/api/payments/webhook",
+        headers={
+            "X-Signature": f"t={timestamp},v1={'0' * 64}"
+        },
+        json={
+            "id": "evt_expired_test",
+            "type": "payment.succeeded",
+            "data": {
+                "order_id": 1,
+                "amount": 250
+            }
+        }
+    )
+
+    assert response.status_code == 401
+
+    assert response.json()["detail"] == "Webhook timestamp expired"
 
 
 # =====================================
@@ -242,3 +269,272 @@ def test_order_idempotency(registered_customer):
     print("FIRST ORDER ID:", first_response.json()["id"])
     print("SECOND ORDER ID:", second_response.json()["id"])
     print("IDEMPOTENCY TEST SUCCESSFUL!")
+# =====================================
+# TEST 8: WEBHOOK INVALID SIGNATURE
+# =====================================
+
+def test_webhook_rejects_invalid_signature():
+
+    timestamp = str(int(time.time()))
+
+    response = client.post(
+        "/api/payments/webhook",
+        headers={
+            "X-Signature": f"t={timestamp},v1={'0' * 64}"
+        },
+        json={
+            "id": "evt_invalid_test",
+            "type": "payment.succeeded",
+            "data": {
+                "order_id": 1,
+                "amount": 250
+            }
+        }
+    )
+
+    assert response.status_code == 401
+
+    assert response.json()["detail"] == "Invalid webhook signature"
+# =====================================
+# TEST 10: WEBHOOK INVALID JSON
+# =====================================
+
+def test_webhook_rejects_invalid_json():
+
+    import os
+    import hmac
+    import hashlib
+
+    timestamp = str(int(time.time()))
+    raw_body = b"{invalid json"
+
+    secret = os.getenv("PAYMENT_WEBHOOK_SECRET")
+
+    signed_payload = timestamp.encode() + b"." + raw_body
+
+    signature = hmac.new(
+        secret.encode(),
+        signed_payload,
+        hashlib.sha256
+    ).hexdigest()
+
+    response = client.post(
+        "/api/payments/webhook",
+        headers={
+            "X-Signature": f"t={timestamp},v1={signature}",
+            "Content-Type": "application/json"
+        },
+        content=raw_body
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Invalid JSON payload"
+# =====================================
+# TEST 11: WEBHOOK INVALID JSON TYPE
+# =====================================
+
+def test_webhook_rejects_json_array():
+
+    import os
+    import hmac
+    import hashlib
+
+    timestamp = str(int(time.time()))
+    raw_body = b'["payment.succeeded"]'
+
+    secret = os.getenv("PAYMENT_WEBHOOK_SECRET")
+
+    signed_payload = timestamp.encode() + b"." + raw_body
+
+    signature = hmac.new(
+        secret.encode(),
+        signed_payload,
+        hashlib.sha256
+    ).hexdigest()
+
+    response = client.post(
+        "/api/payments/webhook",
+        headers={
+            "X-Signature": f"t={timestamp},v1={signature}",
+            "Content-Type": "application/json"
+        },
+        content=raw_body
+    )
+
+    assert response.status_code == 400
+
+    assert response.json()["detail"] == "Webhook payload must be a JSON object"
+# =====================================
+# TEST 12: SUCCESSFUL PAYMENT WEBHOOK
+# =====================================
+
+def test_webhook_successful_payment(registered_customer):
+
+    import os
+    import hmac
+    import hashlib
+    import json
+
+    # 1. Login customer
+    login_response = client.post(
+        "/api/customers/login",
+        json={
+            "email": TEST_EMAIL,
+            "password": TEST_PASSWORD
+        }
+    )
+
+    token = login_response.json()["access_token"]
+
+    # 2. Create a fresh order
+    order_response = client.post(
+        "/api/orders",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Idempotency-Key": f"payment-test-{uuid4().hex}"
+        },
+        json={
+            "restaurant_id": 1,
+            "total": 250,
+            "delivery_lat": 14.4427,
+            "delivery_lng": 79.9866
+        }
+    )
+
+    assert order_response.status_code == 200
+
+    order_id = order_response.json()["id"]
+
+    # 3. Prepare payment event
+    payload = {
+        "id": f"evt_success_{uuid4().hex}",
+        "type": "payment.succeeded",
+        "data": {
+            "order_id": order_id,
+            "amount": 250
+        }
+    }
+
+    raw_body = json.dumps(
+        payload,
+        separators=(",", ":")
+    ).encode()
+
+    # 4. Generate valid HMAC signature
+    timestamp = str(int(time.time()))
+
+    secret = os.getenv("PAYMENT_WEBHOOK_SECRET")
+
+    signed_payload = timestamp.encode() + b"." + raw_body
+
+    signature = hmac.new(
+        secret.encode(),
+        signed_payload,
+        hashlib.sha256
+    ).hexdigest()
+
+    # 5. Send webhook
+    response = client.post(
+        "/api/payments/webhook",
+        headers={
+            "X-Signature": f"t={timestamp},v1={signature}",
+            "Content-Type": "application/json"
+        },
+        content=raw_body
+    )
+
+    assert response.status_code == 200
+
+    assert response.json()["payment_status"] == "SUCCESS"
+
+    assert response.json()["order_id"] == order_id
+
+    print("SUCCESSFUL PAYMENT:", response.json())
+# =====================================
+# TEST 13: DUPLICATE PAYMENT WEBHOOK
+# =====================================
+
+def test_webhook_prevents_duplicate_payment(registered_customer):
+
+    import os
+    import hmac
+    import hashlib
+    import json
+
+    login_response = client.post(
+        "/api/customers/login",
+        json={
+            "email": TEST_EMAIL,
+            "password": TEST_PASSWORD
+        }
+    )
+
+    token = login_response.json()["access_token"]
+
+    order_response = client.post(
+        "/api/orders",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Idempotency-Key": f"duplicate-payment-{uuid4().hex}"
+        },
+        json={
+            "restaurant_id": 1,
+            "total": 250,
+            "delivery_lat": 14.4427,
+            "delivery_lng": 79.9866
+        }
+    )
+
+    order_id = order_response.json()["id"]
+
+    payload = {
+        "id": f"evt_duplicate_{uuid4().hex}",
+        "type": "payment.succeeded",
+        "data": {
+            "order_id": order_id,
+            "amount": 250
+        }
+    }
+
+    raw_body = json.dumps(
+        payload,
+        separators=(",", ":")
+    ).encode()
+
+    timestamp = str(int(time.time()))
+
+    secret = os.getenv("PAYMENT_WEBHOOK_SECRET")
+
+    signed_payload = timestamp.encode() + b"." + raw_body
+
+    signature = hmac.new(
+        secret.encode(),
+        signed_payload,
+        hashlib.sha256
+    ).hexdigest()
+
+    headers = {
+        "X-Signature": f"t={timestamp},v1={signature}",
+        "Content-Type": "application/json"
+    }
+
+    first_response = client.post(
+        "/api/payments/webhook",
+        headers=headers,
+        content=raw_body
+    )
+
+    second_response = client.post(
+        "/api/payments/webhook",
+        headers=headers,
+        content=raw_body
+    )
+
+    assert first_response.status_code == 200
+    assert second_response.status_code == 200
+
+    assert first_response.json()["payment_status"] == "SUCCESS"
+
+    assert second_response.json()["message"] == "Webhook already processed"
+
+    print("DUPLICATE WEBHOOK PROTECTION SUCCESSFUL!")

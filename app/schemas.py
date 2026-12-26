@@ -93,3 +93,18 @@ class RiderLocationUpdate(BaseModel):
 class RiderLogin(BaseModel):
     phone: str = Field(min_length=10, max_length=15)
     password: str = Field(min_length=8)
+# =====================================
+# EVALUATOR ACTORS SCHEMA
+# =====================================
+
+class EvalNear(BaseModel):
+    lat: float = Field(ge=-90, le=90)
+    lng: float = Field(ge=-180, le=180)
+
+
+class EvalActorsRequest(BaseModel):
+    riders: int = Field(ge=0, le=100)
+    restaurants: int = Field(ge=0, le=100)
+    customers: int = Field(ge=0, le=100)
+    near: EvalNear
+    rider_capacity: int = Field(default=2, ge=1, le=10)

@@ -2,8 +2,11 @@ from pathlib import Path
 from datetime import datetime
 import os
 import hmac
+import hashlib
 import uuid
 import math
+import json
+from decimal import Decimal, InvalidOperation
 import jwt
 
 from dotenv import load_dotenv
@@ -26,6 +29,7 @@ from fastapi import (
     Depends,
     HTTPException,
     Header,
+    Request,
     WebSocket,
     WebSocketDisconnect
 )
@@ -66,9 +70,9 @@ from app.schemas import (
     OrderStatusUpdate,
     RiderLocationUpdate,
     OrderTrackingResponse,
-    RiderLogin
+    RiderLogin,
+    EvalActorsRequest
 )
-
 # =====================================
 # SECURITY
 # =====================================
@@ -131,6 +135,105 @@ app = FastAPI(
 )
 
 app.include_router(ml_router)
+# =====================================
+# EVALUATOR ACTORS ENDPOINT
+# =====================================
+
+@app.post("/api/eval/actors")
+def create_eval_actors(
+    payload: EvalActorsRequest,
+    db: Session = Depends(get_db)
+):
+
+    if os.getenv("ENABLE_EVAL_ENDPOINTS", "false").lower() != "true":
+        raise HTTPException(
+            status_code=404,
+            detail="Evaluator endpoints are disabled"
+        )
+
+    customers = []
+    restaurants = []
+    riders = []
+
+    try:
+        # CREATE CUSTOMERS
+        for i in range(payload.customers):
+            password = uuid.uuid4().hex
+
+            customer = Customer(
+                name=f"Eval Customer {i + 1}",
+                email=f"eval_customer_{uuid.uuid4().hex}@example.com",
+                phone=str(uuid.uuid4().int % 10**10).zfill(10),
+                password_hash=hash_password(password)
+            )
+
+            db.add(customer)
+            db.flush()
+
+            customers.append({
+                "id": customer.id,
+                "token": create_access_token({
+                    "sub": str(customer.id),
+                    "role": "customer"
+                })
+            })
+
+        # CREATE RESTAURANTS
+        for i in range(payload.restaurants):
+            restaurant = Restaurant(
+                name=f"Eval Restaurant {i + 1}",
+                email=f"eval_restaurant_{uuid.uuid4().hex}@example.com",
+                latitude=Decimal(str(payload.near.lat)),
+                longitude=Decimal(str(payload.near.lng))
+            )
+
+            db.add(restaurant)
+            db.flush()
+
+            restaurants.append({
+                "id": restaurant.id
+            })
+
+        # CREATE RIDERS
+        for i in range(payload.riders):
+            password = uuid.uuid4().hex
+
+            rider = Rider(
+                name=f"Eval Rider {i + 1}",
+                phone=str(uuid.uuid4().int % 10**10).zfill(10),
+                password_hash=hash_password(password),
+                capacity=payload.rider_capacity,
+                is_available=True,
+                latitude=Decimal(str(payload.near.lat)),
+                longitude=Decimal(str(payload.near.lng)),
+                last_location_update=datetime.now()
+            )
+
+            db.add(rider)
+            db.flush()
+
+            riders.append({
+                "id": rider.id,
+                "token": create_access_token({
+                    "sub": str(rider.id),
+                    "role": "rider"
+                })
+            })
+
+        db.commit()
+
+        return {
+            "customers": customers,
+            "restaurants": restaurants,
+            "riders": riders
+        }
+
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Could not create evaluator actors"
+        )
 
 
 # =====================================
@@ -805,9 +908,8 @@ def get_order_details(
 
     return order
 
-
 # =====================================
-# CREATE SIMULATED PAYMENT
+# DISABLE SIMULATED PAYMENT CONFIRMATION
 # =====================================
 
 @app.post("/api/orders/{order_id}/payment")
@@ -817,54 +919,170 @@ def create_payment(
     current_customer: Customer = Depends(get_current_customer)
 ):
 
+    raise HTTPException(
+        status_code=409,
+        detail="Payment must be confirmed through the verified payment provider webhook"
+    )
+        
+# =====================================
+# PAYMENT PROVIDER WEBHOOK
+# =====================================
+
+@app.post("/api/payments/webhook")
+async def payment_webhook(
+    request: Request,
+    x_signature: str = Header(None, alias="X-Signature"),
+    db: Session = Depends(get_db)
+):
+
+    # 1. Get webhook secret
+    webhook_secret = os.getenv("PAYMENT_WEBHOOK_SECRET")
+
+    if not webhook_secret:
+        raise HTTPException(
+            status_code=500,
+            detail="Payment webhook is not configured"
+        )
+
+    # 2. Read original request body
+    raw_body = await request.body()
+
+    # 3. Verify signature header
+    if not x_signature:
+        raise HTTPException(
+            status_code=401,
+            detail="Missing webhook signature"
+        )
+
+    try:
+        signature_parts = dict(
+            part.split("=", 1)
+            for part in x_signature.split(",")
+        )
+
+        timestamp = signature_parts["t"]
+        
+        timestamp_value = int(timestamp)
+
+        # Reject webhook requests older than 5 minutes
+        if abs(datetime.now().timestamp() - timestamp_value) > 300:
+            raise HTTPException(
+                status_code=401,
+                detail="Webhook timestamp expired"
+            )
+        received_signature = signature_parts["v1"]
+
+        signed_payload = timestamp.encode() + b"." + raw_body
+
+        expected_signature = hmac.new(
+            webhook_secret.encode(),
+            signed_payload,
+            hashlib.sha256
+        ).hexdigest()
+
+        if not hmac.compare_digest(
+            expected_signature,
+            received_signature
+        ):
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid webhook signature"
+            )
+    except (ValueError, KeyError):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid signature format"
+        )
+        
+
+    # 4. Parse webhook JSON
+    try:
+        payload = json.loads(raw_body)
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid JSON payload"
+        )
+        
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=400,
+            detail="Webhook payload must be a JSON object"
+        )
+    # 5. Validate event
+    if payload.get("type") != "payment.succeeded":
+        return {"message": "Event ignored"}
+
+    event_id = payload.get("id")
+    data = payload.get("data", {})
+
+    if not event_id or not isinstance(data, dict):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid payment event"
+        )
+
+    try:
+        order_id = int(data["order_id"])
+        amount = Decimal(str(data["amount"]))
+
+        if not amount.is_finite() or amount <= 0:
+            raise ValueError()
+
+    except (KeyError, TypeError, ValueError, InvalidOperation):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid payment details"
+        )
+
+    # 6. Prevent duplicate webhook processing
+    existing_event = (
+        db.query(Payment)
+        .filter(
+            Payment.webhook_event_id == str(event_id)
+        )
+        .first()
+    )
+
+    if existing_event:
+        return {
+            "message": "Webhook already processed",
+            "payment_status": existing_event.payment_status
+        }
+
+    # 7. Find order
     order = db.query(Order).filter(
         Order.id == order_id
-    ).first()
+    ).with_for_update().first()
 
     if not order:
-
         raise HTTPException(
             status_code=404,
             detail="Order not found"
         )
 
-    if order.customer_id != current_customer.id:
-
-        raise HTTPException(
-            status_code=403,
-            detail="You cannot pay for this order"
-        )
-
     if order.status == "CANCELLED":
-
         raise HTTPException(
             status_code=400,
-            detail="Cannot pay for a cancelled order"
+            detail="Cannot process payment for cancelled order"
         )
 
-    if order.payment_status == "SUCCESS":
+    # 8. Verify payment amount
+    if amount != Decimal(str(order.total)):
+        raise HTTPException(
+            status_code=400,
+            detail="Payment amount does not match order total"
+        )
 
-        existing_payment = db.query(Payment).filter(
-            Payment.order_id == order_id,
-            Payment.payment_status == "SUCCESS"
-        ).first()
-
-        return {
-            "message": "Payment already completed",
-            "order_id": order_id,
-            "payment_id": existing_payment.id if existing_payment else None,
-            "payment_status": "SUCCESS"
-        }
-
+    # 9. Create successful payment record
     try:
-
-        transaction_id = "SIM-TXN-" + uuid.uuid4().hex
 
         new_payment = Payment(
             order_id=order.id,
-            transaction_id=transaction_id,
-            amount=order.total,
+            transaction_id="WEBHOOK-" + str(event_id),
+            amount=amount,
             payment_status="SUCCESS",
+            webhook_event_id=str(event_id),
             created_at=datetime.now()
         )
 
@@ -873,26 +1091,39 @@ def create_payment(
         order.payment_status = "SUCCESS"
 
         db.commit()
-        db.refresh(new_payment)
 
         return {
-            "message": "Payment completed successfully!",
-            "payment_id": new_payment.id,
+            "message": "Payment webhook processed successfully",
             "order_id": order.id,
-            "transaction_id": new_payment.transaction_id,
-            "amount": float(new_payment.amount),
-            "payment_status": new_payment.payment_status
+            "payment_status": "SUCCESS",
+            "event_id": event_id
         }
 
-    except Exception:
+    except IntegrityError:
+        db.rollback()
 
+        existing_event = db.query(Payment).filter(
+            Payment.webhook_event_id == str(event_id)
+        ).first()
+
+        if existing_event:
+            return {
+                "message": "Webhook already processed",
+                "payment_status": existing_event.payment_status
+            }
+
+        raise HTTPException(
+            status_code=409,
+            detail="Duplicate payment transaction"
+        )
+
+    except Exception:
         db.rollback()
 
         raise HTTPException(
             status_code=500,
-            detail="Payment processing failed"
+            detail="Payment webhook processing failed"
         )
-
 
 # =====================================
 # GET PAYMENT DETAILS
@@ -1106,7 +1337,45 @@ def track_order(
         "longitude": latest_location.longitude if latest_location else None,
         "estimated_delivery_time_minutes": estimated_time
     }
+# =====================================
+# GET RIDER DELIVERY OFFERS
+# =====================================
 
+@app.get("/api/riders/{rider_id}/offers")
+def get_rider_offers(
+    rider_id: int,
+    db: Session = Depends(get_db),
+    current_rider: Rider = Depends(get_current_rider)
+):
+
+    # Verify rider identity
+    if rider_id != current_rider.id:
+        raise HTTPException(
+            status_code=403,
+            detail="You cannot view another rider's offers"
+        )
+
+    # Get pending, non-expired offers
+    offers = (
+        db.query(DispatchOffer)
+        .filter(
+            DispatchOffer.rider_id == rider_id,
+            DispatchOffer.status == "PENDING",
+            DispatchOffer.expires_at > datetime.now()
+        )
+        .order_by(DispatchOffer.created_at.asc())
+        .all()
+    )
+
+    return {
+        "offers": [
+            {
+                "offer_id": offer.id,
+                "order_id": offer.order_id
+            }
+            for offer in offers
+        ]
+    }
 # =====================================
 # RIDER OFFER ACCEPTANCE
 # =====================================

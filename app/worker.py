@@ -120,8 +120,6 @@ def process_dispatch_jobs():
         process_expired_offers(db)
 
         # 2. Get eligible pending or waiting jobs.
-        # Dispatch only after successful payment
-        # and restaurant readiness.
 
         job = (
             db.query(DispatchJob)
@@ -262,7 +260,21 @@ def process_dispatch_jobs():
             for rider_id, count in active_offers
         }
 
-        # 10. Select riders with remaining capacity.
+        # 10. Find riders who already received this order.
+
+        previously_offered_rider_ids = {
+            offer.rider_id
+            for offer in (
+                db.query(DispatchOffer)
+                .filter(
+                    DispatchOffer.order_id == job.order_id
+                )
+                .all()
+            )
+        }
+
+        # 11. Select riders with remaining capacity.
+        # Exclude riders who received previous offers.
 
         eligible_riders = [
             rider
@@ -270,9 +282,10 @@ def process_dispatch_jobs():
             if active_offer_counts.get(
                 rider.id, 0
             ) < rider.capacity
+            and rider.id not in previously_offered_rider_ids
         ]
 
-        # 11. Debug information.
+        # 12. Debug information.
 
         print("\n========== DISPATCH DEBUG ==========")
 
@@ -281,6 +294,11 @@ def process_dispatch_jobs():
         print(
             "Active offer counts:",
             active_offer_counts
+        )
+
+        print(
+            "Previously offered rider IDs:",
+            previously_offered_rider_ids
         )
 
         print(
@@ -293,14 +311,14 @@ def process_dispatch_jobs():
             [r.id for r in eligible_riders]
         )
 
-        # 12. Select nearest eligible rider.
+        # 13. Select nearest eligible rider.
 
         rider = select_best_rider(
             eligible_riders,
             restaurant
         )
 
-        # 13. No eligible rider available.
+        # 14. No eligible rider available.
 
         if not rider:
 
@@ -310,7 +328,7 @@ def process_dispatch_jobs():
             db.commit()
 
             print(
-                f"No eligible riders for Order "
+                f"No new eligible riders for Order "
                 f"{job.order_id}. Waiting for riders."
             )
 
@@ -318,7 +336,7 @@ def process_dispatch_jobs():
 
             return
 
-        # 14. Create new rider offer.
+        # 15. Create new rider offer.
 
         new_offer = DispatchOffer(
             order_id=job.order_id,
@@ -335,7 +353,7 @@ def process_dispatch_jobs():
 
         db.add(new_offer)
 
-        # 15. Update dispatch job.
+        # 16. Update dispatch job.
 
         job.status = "PROCESSED"
         job.attempts += 1
