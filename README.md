@@ -85,6 +85,7 @@ The system provides customer authentication, order management, intelligent rider
 Tomato-Delivery-Backend/
 │
 ├── app/
+│   ├── __init__.py
 │   ├── main.py
 │   ├── database.py
 │   ├── models.py
@@ -96,12 +97,12 @@ Tomato-Delivery-Backend/
 │   └── ml/
 │       ├── predict.py
 │       ├── routes.py
+│       ├── train_model.py
 │       └── delivery_time_model.pkl
 │
 ├── docs/
 ├── scripts/
 ├── tests/
-│
 ├── .env.example
 ├── .gitignore
 ├── requirements.txt
