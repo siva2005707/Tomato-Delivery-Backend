@@ -41,4 +41,3 @@ def predict_delivery(request: DeliveryPredictionRequest):
             status_code=500,
             detail="ML prediction failed"
         )
-        app.include_router(ml_router)

@@ -27,18 +27,25 @@ OFFER_VALIDITY_SECONDS = 30
 # PROCESS EXPIRED OFFERS
 # =====================================
 
-def process_expired_offers(db):
+def process_expired_offers(db, order_id=None):
 
     now = datetime.now()
 
-    expired_offers = (
+    expired_query = (
         db.query(DispatchOffer)
         .filter(
             DispatchOffer.status == "PENDING",
             DispatchOffer.expires_at <= now
         )
-        .all()
     )
+
+    # Process only the requested order when specified.
+    if order_id is not None:
+        expired_query = expired_query.filter(
+            DispatchOffer.order_id == order_id
+        )
+
+    expired_offers = expired_query.all()
 
     for offer in expired_offers:
 
@@ -64,7 +71,6 @@ def process_expired_offers(db):
         )
 
         if not order or order.status == "CANCELLED":
-
             job.status = "CANCELLED"
             continue
 
@@ -109,7 +115,7 @@ def process_expired_offers(db):
 # PROCESS DISPATCH JOBS
 # =====================================
 
-def process_dispatch_jobs():
+def process_dispatch_jobs(order_id=None):
 
     db = SessionLocal()
 
@@ -117,9 +123,8 @@ def process_dispatch_jobs():
 
         # 1. Process expired offers.
 
-        process_expired_offers(db)
-
-        # 2. Get eligible pending or waiting jobs.
+        process_expired_offers(db, order_id)
+        # 2. Get eligible dispatch job.
 
         job = (
             db.query(DispatchJob)
@@ -128,6 +133,11 @@ def process_dispatch_jobs():
                 DispatchJob.order_id == Order.id
             )
             .filter(
+                                *(
+                    [DispatchJob.order_id == order_id]
+                    if order_id is not None
+                    else []
+                ),
                 DispatchJob.status.in_(
                     ["PENDING", "WAITING"]
                 ),
@@ -135,6 +145,7 @@ def process_dispatch_jobs():
                 Order.status == "READY_FOR_PICKUP"
             )
             .order_by(
+                DispatchJob.status.asc(),
                 DispatchJob.id.asc()
             )
             .first()
@@ -260,7 +271,7 @@ def process_dispatch_jobs():
             for rider_id, count in active_offers
         }
 
-        # 10. Find riders who already received this order.
+        # 10. Find previously offered riders.
 
         previously_offered_rider_ids = {
             offer.rider_id
@@ -274,7 +285,6 @@ def process_dispatch_jobs():
         }
 
         # 11. Select riders with remaining capacity.
-        # Exclude riders who received previous offers.
 
         eligible_riders = [
             rider
@@ -311,14 +321,33 @@ def process_dispatch_jobs():
             [r.id for r in eligible_riders]
         )
 
-        # 13. Select nearest eligible rider.
+        # 13. Get latest offer time for each rider.
+
+        last_offers = (
+            db.query(
+                DispatchOffer.rider_id,
+                func.max(DispatchOffer.created_at)
+            )
+            .group_by(
+                DispatchOffer.rider_id
+            )
+            .all()
+        )
+
+        last_offer_times = {
+            rider_id: offer_time
+            for rider_id, offer_time in last_offers
+        }
+
+        # 14. Select nearest and fairest rider.
 
         rider = select_best_rider(
             eligible_riders,
-            restaurant
+            restaurant,
+            last_offer_times
         )
 
-        # 14. No eligible rider available.
+        # 15. Check rider availability.
 
         if not rider:
 
@@ -336,28 +365,32 @@ def process_dispatch_jobs():
 
             return
 
-        # 15. Create new rider offer.
+        # 16. Create new rider offer.
+
+        offer_created_at = datetime.now()
 
         new_offer = DispatchOffer(
             order_id=job.order_id,
             rider_id=rider.id,
             status="PENDING",
             expires_at=(
-                datetime.now()
+                offer_created_at
                 + timedelta(
                     seconds=OFFER_VALIDITY_SECONDS
                 )
             ),
-            created_at=datetime.now()
+            created_at=offer_created_at
         )
 
         db.add(new_offer)
 
-        # 16. Update dispatch job.
+        # 17. Update dispatch job.
 
         job.status = "PROCESSED"
         job.attempts += 1
         job.processed_at = datetime.now()
+
+        # Save offer and job together.
 
         db.commit()
 
@@ -366,6 +399,7 @@ def process_dispatch_jobs():
         print("Order ID:", job.order_id)
         print("Rider ID:", rider.id)
         print("Rider Name:", rider.name)
+        print("Offer ID:", new_offer.id)
         print("Attempt:", job.attempts)
 
         print(

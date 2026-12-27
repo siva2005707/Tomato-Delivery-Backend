@@ -538,3 +538,73 @@ def test_webhook_prevents_duplicate_payment(registered_customer):
     assert second_response.json()["message"] == "Webhook already processed"
 
     print("DUPLICATE WEBHOOK PROTECTION SUCCESSFUL!")
+    # =====================================
+# TEST 14: AI CUSTOMER SUPPORT CHATBOT
+# =====================================
+
+def test_customer_support_chatbot(registered_customer):
+
+    # 1. Login customer
+    login_response = client.post(
+        "/api/customers/login",
+        json={
+            "email": TEST_EMAIL,
+            "password": TEST_PASSWORD
+        }
+    )
+
+    assert login_response.status_code == 200
+
+    token = login_response.json()["access_token"]
+
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Idempotency-Key": f"support-test-{uuid4().hex}"
+    }
+
+    # 2. Create a fresh order
+    order_response = client.post(
+        "/api/orders",
+        headers=headers,
+        json={
+            "restaurant_id": 1,
+            "total": 250,
+            "delivery_lat": 14.4427,
+            "delivery_lng": 79.9866
+        }
+    )
+
+    assert order_response.status_code == 200
+
+    order_id = order_response.json()["id"]
+
+    # 3. Test different chatbot questions
+    questions = [
+        ("What is my order status?", "currently"),
+        ("What is my payment status?", "payment status"),
+        ("When will my order be delivered?", "estimated delivery time"),
+        ("Where is my delivery rider?", "rider"),
+        ("Can you help me?", "I can help")
+    ]
+
+    for question, expected_text in questions:
+
+        response = client.post(
+            "/api/support/ask",
+            headers={
+                "Authorization": f"Bearer {token}"
+            },
+            json={
+                "order_id": order_id,
+                "question": question
+            }
+        )
+
+        assert response.status_code == 200
+
+        result = response.json()
+
+        assert result["order_id"] == order_id
+        assert expected_text.lower() in result["answer"].lower()
+
+    print("CUSTOMER SUPPORT CHATBOT TEST PASSED!")

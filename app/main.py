@@ -71,7 +71,12 @@ from app.schemas import (
     RiderLocationUpdate,
     OrderTrackingResponse,
     RiderLogin,
-    EvalActorsRequest
+    RiderCreate,
+    EvalActorsRequest,
+    SupportAskRequest,
+    RestaurantCreate,
+    RestaurantUpdate,
+    RestaurantResponse
 )
 # =====================================
 # SECURITY
@@ -478,6 +483,62 @@ def customer_login(
         "access_token": access_token,
         "token_type": "bearer"
     }
+# =====================================
+# RIDER REGISTRATION
+# =====================================
+
+@app.post("/api/riders/register")
+def register_rider(
+    rider: RiderCreate,
+    db: Session = Depends(get_db)
+):
+
+    # Check duplicate phone number
+    existing_rider = db.query(Rider).filter(
+        Rider.phone == rider.phone
+    ).first()
+
+    if existing_rider:
+        raise HTTPException(
+            status_code=409,
+            detail="Phone number already registered"
+        )
+
+    try:
+        # Hash password before saving
+        new_rider = Rider(
+            name=rider.name,
+            phone=rider.phone,
+            password_hash=hash_password(rider.password),
+            capacity=rider.capacity,
+            is_available=True
+        )
+
+        db.add(new_rider)
+        db.commit()
+        db.refresh(new_rider)
+
+        return {
+            "message": "Rider Registration Successful!",
+            "rider_id": new_rider.id,
+            "name": new_rider.name,
+            "phone": new_rider.phone,
+            "capacity": new_rider.capacity
+        }
+
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Phone number already registered"
+        )
+
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Rider registration failed"
+        )
 # =====================================
 # RIDER LOGIN
 # =====================================
@@ -923,7 +984,7 @@ def create_payment(
         status_code=409,
         detail="Payment must be confirmed through the verified payment provider webhook"
     )
-        
+
 # =====================================
 # PAYMENT PROVIDER WEBHOOK
 # =====================================
@@ -961,7 +1022,7 @@ async def payment_webhook(
         )
 
         timestamp = signature_parts["t"]
-        
+
         timestamp_value = int(timestamp)
 
         # Reject webhook requests older than 5 minutes
@@ -993,7 +1054,7 @@ async def payment_webhook(
             status_code=400,
             detail="Invalid signature format"
         )
-        
+
 
     # 4. Parse webhook JSON
     try:
@@ -1003,7 +1064,7 @@ async def payment_webhook(
             status_code=400,
             detail="Invalid JSON payload"
         )
-        
+
     if not isinstance(payload, dict):
         raise HTTPException(
             status_code=400,
@@ -1124,6 +1185,17 @@ async def payment_webhook(
             status_code=500,
             detail="Payment webhook processing failed"
         )
+    return {
+        "message": "Customer support response generated successfully",
+        "order_id": order.id,
+        "question": request.question,
+        "answer": answer,
+        "order_status": order.status,
+        "payment_status": payment_status,
+        "rider_name": rider_name,
+        "rider_latitude": latitude,
+        "rider_longitude": longitude
+    }
 
 # =====================================
 # GET PAYMENT DETAILS
@@ -1176,7 +1248,112 @@ def get_payment_details(
         "created_at": payment.created_at
     }
 
+# =====================================
+# AI CUSTOMER SUPPORT CHATBOT
+# =====================================
 
+@app.post("/api/support/ask")
+def ask_customer_support(
+    request: SupportAskRequest,
+    db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer)
+):
+    # 1. Find order
+    order = db.query(Order).filter(
+        Order.id == request.order_id,
+        Order.customer_id == current_customer.id
+    ).first()
+
+    if not order:
+        raise HTTPException(
+            status_code=404,
+            detail="Order not found"
+        )
+
+    question = request.question.lower()
+
+    # 2. Get payment information
+    payment = db.query(Payment).filter(
+        Payment.order_id == order.id
+    ).first()
+
+    payment_status = (
+        payment.payment_status if payment else order.payment_status
+    )
+
+    # 3. Get accepted rider
+    accepted_offer = db.query(DispatchOffer).filter(
+        DispatchOffer.order_id == order.id,
+        DispatchOffer.status == "ACCEPTED"
+    ).first()
+
+    rider_name = None
+    latitude = None
+    longitude = None
+
+    if accepted_offer:
+        rider = db.query(Rider).filter(
+            Rider.id == accepted_offer.rider_id
+        ).first()
+
+        if rider:
+            rider_name = rider.name
+            location = db.query(RiderLocation).filter(
+                RiderLocation.rider_id == rider.id
+            ).order_by(
+                RiderLocation.recorded_at.desc(),
+                RiderLocation.id.desc()
+            ).first()
+
+            if location:
+                latitude = float(location.latitude)
+                longitude = float(location.longitude)
+    # 4. Generate support answer
+    if any(word in question for word in ["payment", "paid", "refund"]):
+        answer = f"Your payment status is {payment_status}."
+
+    elif any(word in question for word in ["rider", "location", "track"]):
+        if rider_name:
+            answer = f"Your delivery rider is {rider_name}."
+
+            if latitude is not None and longitude is not None:
+                answer += (
+                    f" Latest location: latitude {latitude}, "
+                    f"longitude {longitude}."
+                )
+        else:
+            answer = "A delivery rider has not been assigned yet."
+
+    elif any(word in question for word in ["delivery", "deliver", "time", "eta", "late", "when"]):
+        answer = (
+            f"Your estimated delivery time is "
+            f"{order.estimated_delivery_time_minutes} minutes. "
+            f"Current order status: {order.status}."
+        )
+
+    elif any(word in question for word in ["status", "where", "order"]):
+        answer = (
+            f"Your order #{order.id} is currently {order.status}."
+        )
+
+    else:
+        answer = (
+            f"I can help with your order #{order.id}. "
+            "You can ask about order status, payment, "
+            "delivery time, or rider tracking."
+        )
+    # 5. Return response
+    return {
+        "message": "Customer support response generated successfully",
+        "order_id": order.id,
+        "question": request.question,
+        "answer": answer,
+        "order_status": order.status,
+        "payment_status": payment_status,
+        "rider_name": rider_name,
+        "rider_latitude": latitude,
+        "rider_longitude": longitude
+    }
 # =====================================
 # RIDER LOCATION UPDATE + WEBSOCKET
 # =====================================
@@ -1256,87 +1433,6 @@ async def update_rider_location(
             status_code=500,
             detail="Failed to update rider location"
         )
-# =====================================
-# ORDER TRACKING WITH ML ETA
-# =====================================
-
-@app.get(
-    "/api/orders/{order_id}/track",
-    response_model=OrderTrackingResponse
-)
-def track_order(
-    order_id: int,
-    db: Session = Depends(get_db),
-    current_customer: Customer = Depends(get_current_customer)
-):
-
-    order = db.query(Order).filter(
-        Order.id == order_id
-    ).first()
-
-    if not order:
-
-        raise HTTPException(
-            status_code=404,
-            detail="Order not found"
-        )
-
-    if order.customer_id != current_customer.id:
-
-        raise HTTPException(
-            status_code=403,
-            detail="You cannot track this order"
-        )
-
-    accepted_offer = db.query(DispatchOffer).filter(
-        DispatchOffer.order_id == order_id,
-        DispatchOffer.status == "ACCEPTED"
-    ).first()
-
-    estimated_time = (
-        float(order.estimated_delivery_time_minutes)
-        if order.estimated_delivery_time_minutes is not None
-        else None
-    )
-
-    if not accepted_offer:
-
-        return {
-            "order_id": order.id,
-            "order_status": order.status,
-            "rider_id": None,
-            "rider_name": None,
-            "latitude": None,
-            "longitude": None,
-            "estimated_delivery_time_minutes": estimated_time
-        }
-
-    rider = db.query(Rider).filter(
-        Rider.id == accepted_offer.rider_id
-    ).first()
-
-    if not rider:
-
-        raise HTTPException(
-            status_code=404,
-            detail="Rider not found"
-        )
-
-    latest_location = db.query(RiderLocation).filter(
-        RiderLocation.rider_id == rider.id
-    ).order_by(
-        RiderLocation.id.desc()
-    ).first()
-
-    return {
-        "order_id": order.id,
-        "order_status": order.status,
-        "rider_id": rider.id,
-        "rider_name": rider.name,
-        "latitude": latest_location.latitude if latest_location else None,
-        "longitude": latest_location.longitude if latest_location else None,
-        "estimated_delivery_time_minutes": estimated_time
-    }
 # =====================================
 # GET RIDER DELIVERY OFFERS
 # =====================================
@@ -1544,4 +1640,191 @@ def accept_rider_offer(
         raise HTTPException(
             status_code=500,
             detail="Failed to accept delivery offer"
+        )
+        # =====================================
+# RESTAURANT APIs
+# =====================================
+
+@app.post("/api/restaurants", response_model=RestaurantResponse)
+def create_restaurant(
+    restaurant: RestaurantCreate,
+    db: Session = Depends(get_db)
+):
+    try:
+        existing = db.query(Restaurant).filter(
+            Restaurant.email == restaurant.email
+        ).first()
+
+        if existing:
+            raise HTTPException(
+                status_code=409,
+                detail="Restaurant email already registered"
+            )
+
+        new_restaurant = Restaurant(
+            name=restaurant.name,
+            email=restaurant.email,
+            address=restaurant.address,
+            latitude=restaurant.latitude,
+            longitude=restaurant.longitude
+        )
+
+        db.add(new_restaurant)
+        db.commit()
+        db.refresh(new_restaurant)
+
+        return new_restaurant
+
+    except HTTPException:
+        db.rollback()
+        raise
+
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Restaurant email already registered"
+        )
+
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+
+            detail="Restaurant creation failed"
+        )
+# =====================================
+# GET ALL RESTAURANTS
+# =====================================
+
+@app.get("/api/restaurants", response_model=list[RestaurantResponse])
+def get_all_restaurants(
+    db: Session = Depends(get_db)
+):
+    restaurants = db.query(Restaurant).all()
+    return restaurants
+# =====================================
+# GET RESTAURANT BY ID
+# =====================================
+
+@app.get(
+    "/api/restaurants/{restaurant_id}",
+    response_model=RestaurantResponse
+)
+def get_restaurant_by_id(
+    restaurant_id: int,
+    db: Session = Depends(get_db)
+):
+    restaurant = db.query(Restaurant).filter(
+        Restaurant.id == restaurant_id
+    ).first()
+
+    if restaurant is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Restaurant not found"
+        )
+
+    return restaurant
+# =====================================
+# UPDATE RESTAURANT
+# =====================================
+
+@app.put(
+    "/api/restaurants/{restaurant_id}",
+    response_model=RestaurantResponse
+)
+def update_restaurant(
+    restaurant_id: int,
+    restaurant_data: RestaurantUpdate,
+    db: Session = Depends(get_db)
+):
+    restaurant = db.query(Restaurant).filter(
+        Restaurant.id == restaurant_id
+    ).first()
+
+    if restaurant is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Restaurant not found"
+        )
+
+    update_data = restaurant_data.model_dump(
+        exclude_unset=True
+    )
+
+    if "email" in update_data:
+        existing = db.query(Restaurant).filter(
+            Restaurant.email == update_data["email"],
+            Restaurant.id != restaurant_id
+        ).first()
+
+        if existing:
+            raise HTTPException(
+                status_code=409,
+                detail="Restaurant email already registered"
+            )
+
+    try:
+        for key, value in update_data.items():
+            setattr(restaurant, key, value)
+
+        db.commit()
+        db.refresh(restaurant)
+
+        return restaurant
+
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Restaurant update conflict"
+        )
+
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Restaurant update failed"
+        )
+# =====================================
+# DELETE RESTAURANT
+# =====================================
+
+@app.delete("/api/restaurants/{restaurant_id}")
+def delete_restaurant(
+    restaurant_id: int,
+    db: Session = Depends(get_db)
+):
+    restaurant = db.query(Restaurant).filter(
+        Restaurant.id == restaurant_id
+    ).first()
+
+    if restaurant is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Restaurant not found"
+        )
+
+    try:
+        db.delete(restaurant)
+        db.commit()
+
+        return {
+            "message": "Restaurant deleted successfully",
+            "restaurant_id": restaurant_id
+        }
+
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot delete restaurant because related orders exist"
+        )
+
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Restaurant deletion failed"
         )

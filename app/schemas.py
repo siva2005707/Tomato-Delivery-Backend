@@ -87,6 +87,17 @@ class RiderLocationUpdate(BaseModel):
     latitude: Decimal = Field(ge=-90, le=90)
     longitude: Decimal = Field(ge=-180, le=180)
 # =====================================
+# RIDER REGISTRATION SCHEMA
+# =====================================
+
+class RiderCreate(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+    phone: str = Field(min_length=10, max_length=15)
+    password: str = Field(min_length=8)
+    capacity: int = Field(default=2, ge=1, le=10)
+
+
+# =====================================
 # RIDER LOGIN SCHEMA
 # =====================================
 
@@ -108,3 +119,40 @@ class EvalActorsRequest(BaseModel):
     customers: int = Field(ge=0, le=100)
     near: EvalNear
     rider_capacity: int = Field(default=2, ge=1, le=10)
+
+# =====================================
+# AI CUSTOMER SUPPORT SCHEMA
+# =====================================
+
+class SupportAskRequest(BaseModel):
+    order_id: int = Field(gt=0)
+    question: str = Field(min_length=3, max_length=1000)
+# =====================================
+# RESTAURANT SCHEMAS
+# =====================================
+
+class RestaurantCreate(BaseModel):
+    name: str = Field(min_length=2, max_length=150)
+    email: EmailStr
+    address: str | None = None
+    latitude: Decimal | None = Field(default=None, ge=-90, le=90)
+    longitude: Decimal | None = Field(default=None, ge=-180, le=180)
+
+
+class RestaurantUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=2, max_length=150)
+    email: EmailStr | None = None
+    address: str | None = None
+    latitude: Decimal | None = Field(default=None, ge=-90, le=90)
+    longitude: Decimal | None = Field(default=None, ge=-180, le=180)
+
+
+class RestaurantResponse(BaseModel):
+    id: int
+    name: str
+    email: str
+    address: str | None = None
+    latitude: Decimal | None = None
+    longitude: Decimal | None = None
+
+    model_config = ConfigDict(from_attributes=True)
