@@ -52,10 +52,12 @@ The system provides customer authentication, order management, intelligent rider
 - WebSocket-based tracking updates
 - Customer authentication and order ownership validation
 
-### 6. Machine Learning
-- Delivery-time prediction
-- Scikit-learn model integration
-- Trained Random Forest model
+### 6. Machine Learning – Delivery Time Prediction
+- Integrated a trained Random Forest Regressor using Scikit-learn.
+- Predicts estimated delivery time based on delivery distance, traffic level and weather level.
+- Uses a trained machine learning model for ETA prediction.
+- API endpoint: `POST /api/ml/predict-delivery-time`
+- Helps estimate delivery time more intelligently.
 
 ### 7. Payment Management
 - Create payment records
@@ -189,6 +191,17 @@ py -m pytest -v
 ## 🎯 Project Objective
 
 To build a practical food delivery backend that combines Python backend development, database management, intelligent rider assignment, asynchronous dispatch processing, real-time communication, customer support and machine learning.
+
+## 🤖 AI-Assisted Development
+
+AI tools were used during the development process to assist with:
+- Understanding backend concepts and architecture.
+- Code development and debugging.
+- Identifying and resolving errors.
+- Improving API implementation and testing.
+- Documentation and problem-solving.
+
+The project also integrates a Scikit-learn Random Forest Regressor for machine learning-based delivery-time prediction.
 
 ## 👨‍💻 Developer
 
