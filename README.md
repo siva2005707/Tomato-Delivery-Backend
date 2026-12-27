@@ -2,7 +2,7 @@
 
 A Python-based food delivery backend built using **FastAPI, MySQL, SQLAlchemy and Machine Learning**.
 
-The system provides customer authentication, order management, intelligent rider assignment, background dispatch processing, real-time rider tracking and delivery-time prediction.
+The system provides customer authentication, order management, intelligent rider assignment, background dispatch processing, real-time rider tracking, delivery-time prediction and customer support.
 
 ## 🚀 Technologies Used
 
@@ -31,12 +31,14 @@ The system provides customer authentication, order management, intelligent rider
 - Create delivery orders
 - View order details
 - Update order status
+- Customer order cancellation
 - Idempotency key support to prevent duplicate orders
 
 ### 3. Smart Rider Assignment
 - Calculate distance between customers and riders
 - Identify nearby available riders
 - Haversine distance calculation
+- Rider capacity handling
 
 ### 4. Background Dispatch Worker
 - Process pending delivery jobs
@@ -48,22 +50,33 @@ The system provides customer authentication, order management, intelligent rider
 - Rider GPS location updates
 - Store rider location information
 - WebSocket-based tracking updates
+- Customer authentication and order ownership validation
 
 ### 6. Machine Learning
 - Delivery-time prediction
 - Scikit-learn model integration
-- Trained delivery-time model
+- Trained Random Forest model
 
 ### 7. Payment Management
 - Create payment records
 - Track payment status
-- Simulated payment processing
+- Simulated payment webhook
+- HMAC-SHA256 signature verification
+- Duplicate webhook event protection
 
-### 8. Automated Testing
+### 8. Customer Support
+- Rule-based customer support endpoint
+- Order status information
+- Payment status information
+- Delivery-time information
+- Rider tracking information
+
+### 9. Automated Testing
 - API testing
 - Authentication testing
 - Order creation testing
 - Idempotency testing
+- Customer support testing
 - WebSocket testing
 
 ## 📁 Project Structure
@@ -79,16 +92,21 @@ Tomato-Delivery-Backend/
 │   ├── security.py
 │   ├── smart_rider.py
 │   ├── worker.py
-│   └── delivery_time_model.pkl
+│   │
+│   └── ml/
+│       ├── predict.py
+│       ├── routes.py
+│       └── delivery_time_model.pkl
 │
+├── docs/
+├── scripts/
 ├── tests/
+│
 ├── .env.example
 ├── .gitignore
 ├── requirements.txt
 ├── README.md
 ├── rider_simulator.py
-├── test_websocket.py
-├── websocket_test.py
 └── ws_client.py
 ```
 
@@ -97,7 +115,7 @@ Tomato-Delivery-Backend/
 ### Step 1: Clone the repository
 
 ```bash
-git clone YOUR_GITHUB_REPOSITORY_URL
+git clone https://github.com/siva2005707/Tomato-Delivery-Backend.git
 cd Tomato-Delivery-Backend
 ```
 
@@ -169,7 +187,7 @@ py -m pytest -v
 
 ## 🎯 Project Objective
 
-To build a practical food delivery backend that combines Python backend development, database management, intelligent rider assignment, asynchronous dispatch processing, real-time communication and machine learning.
+To build a practical food delivery backend that combines Python backend development, database management, intelligent rider assignment, asynchronous dispatch processing, real-time communication, customer support and machine learning.
 
 ## 👨‍💻 Developer
 
